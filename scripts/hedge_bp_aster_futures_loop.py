@@ -191,70 +191,51 @@ def check_aster_order_status(trade: TradeDAO, order_id: str, symbol: str) -> tup
 		return False, f"ERROR: {error_msg}"
 
 
-def get_next_funding_time() -> datetime:
-	"""
-	获取下一个资金费率结算时间（每8小时一次：00:00, 08:00, 16:00 UTC）
-	"""
-	now = datetime.now(timezone.utc)
-	hour = now.hour
-	
-	# 计算下一个资金费率时间
-	if hour < 8:
-		next_hour = 8
-	elif hour < 16:
-		next_hour = 16
-	else:
-		next_hour = 24  # 明天00:00
-	
-	next_funding = now.replace(hour=next_hour % 24, minute=0, second=0, microsecond=0)
-	if next_hour == 24:
-		next_funding += timedelta(days=1)
-	
-	return next_funding
+def get_next_funding_time(now=None) -> datetime:
+	"""UTC 00:00、08:00、16:00，结算时刻本身已进入下一期。"""
+	if now is None:
+		now = datetime.now(timezone.utc)
+	start = now.replace(hour=now.hour // 8 * 8, minute=0, second=0, microsecond=0)
+	return start + timedelta(hours=8)
+
+
+def _pause_minutes(trade_cfg: dict) -> int:
+	value = trade_cfg.get("stop_before_funding_minutes", 5)
+	if not str(value).strip().isdecimal() or not 0 <= int(value) < 480:
+		raise ValueError("stop_before_funding_minutes 必须为 0 到 479 的整数")
+	return int(value)
 
 
 def should_stop_for_funding(stop_before_minutes: int = 5) -> tuple[bool, str]:
-	"""
-	检查是否应该停止交易以等待资金费率
-	返回: (是否应该停止, 原因说明)
-	"""
+	"""暂停区间包含起点，不包含结算时刻。一次判断只读取一次时钟。"""
 	now = datetime.now(timezone.utc)
-	next_funding = get_next_funding_time()
-	time_to_funding = next_funding - now
-	
-	# 如果距离资金费率时间少于指定分钟数，则停止
-	if time_to_funding.total_seconds() <= stop_before_minutes * 60:
-		minutes_left = int(time_to_funding.total_seconds() / 60)
-		seconds_left = int(time_to_funding.total_seconds() % 60)
-		return True, f"距离资金费率时间 {next_funding.strftime('%H:%M')} UTC 还有 {minutes_left}分{seconds_left}秒"
-	
-	return False, f"距离资金费率时间 {next_funding.strftime('%H:%M')} UTC 还有 {int(time_to_funding.total_seconds()/60)}分钟"
+	settlement = get_next_funding_time(now)
+	seconds = (settlement - now).total_seconds()
+	minutes, remainder = divmod(int(seconds), 60)
+	reason = f"距离资金费率时间 {settlement:%H:%M} UTC 还有 {minutes}分{remainder}秒"
+	return seconds <= stop_before_minutes * 60, reason
 
 
-def wait_until_funding_time():
-	"""
-	等待到资金费率时间，然后继续
-	"""
-	next_funding = get_next_funding_time()
-	now = datetime.now(timezone.utc)
-	wait_seconds = (next_funding - now).total_seconds()
-	
-	if wait_seconds > 0:
-		print(f"等待资金费率时间 {next_funding.strftime('%H:%M')} UTC...")
-		print(f"预计等待 {int(wait_seconds/60)} 分钟")
-		
-		# 每分钟输出一次等待状态
-		while wait_seconds > 0:
-			minutes_left = int(wait_seconds / 60)
-			seconds_left = int(wait_seconds % 60)
-			print(f"等待中... 还有 {minutes_left}分{seconds_left}秒")
-			
-			# 等待1分钟或剩余时间（取较小值）
-			sleep_time = min(60, wait_seconds)
-			time.sleep(sleep_time)
-			wait_seconds -= sleep_time
-		
-		print("资金费率时间已到，继续执行对冲策略...")
+def wait_until_funding_time(stop_before_minutes: int = 5):
+	"""唤醒后重读 UTC。若已跨过结算时间，不等待下一个八小时周期。"""
+	while True:
+		now = datetime.now(timezone.utc)
+		seconds = (get_next_funding_time(now) - now).total_seconds()
+		if seconds > stop_before_minutes * 60:
+			return
+		time.sleep(min(60, seconds))
+
+
+class FundingHalt(RuntimeError):
+	"""本轮已有委托时跨入暂停区间，先核对两边状态，不能自动重开一轮。"""
+
+
+def _guard_in_flight_order(stop_before_minutes: int):
+	stop, reason = should_stop_for_funding(stop_before_minutes)
+	if stop:
+		raise FundingHalt(
+			f"{reason}，本轮已开始，停止自动下单。请核对两边的挂单、成交与持仓后再重启。"
+		)
 
 
 def execute_hedge_cycle(bp_markets, bp_orders, aster_trade, bp_symbol, aster_symbol, 
@@ -263,6 +244,7 @@ def execute_hedge_cycle(bp_markets, bp_orders, aster_trade, bp_symbol, aster_sym
 	"""
 	执行一轮完整的对冲策略
 	"""
+	stop_before = _pause_minutes(trade_cfg)
 	print(f"[Cycle {cycle_count}] 开始执行对冲策略")
 	
 	# ---------- 第一腿：BP 做空，ASTER合约 市价买入对冲 ----------
@@ -274,6 +256,11 @@ def execute_hedge_cycle(bp_markets, bp_orders, aster_trade, bp_symbol, aster_sym
 		short_price_str = format(short_price, f".{price_decimals}f")
 		print(f"[Leg1] BP 限价做空价: {short_price_str} (基于最新价 {last})，symbol={bp_symbol}")
 
+		# 取价也可能跨入暂停区间。首单尚未送出，可安全丢弃旧报价。
+		stop, reason = should_stop_for_funding(stop_before)
+		if stop:
+			print(f"[Funding] {reason}，跳过本轮首单")
+			return
 		resp = place_bp_limit_order(bp_orders, bp_symbol, side="Ask", price_str=short_price_str, quantity=quantity)
 		print("[Leg1] BP 做空下单回执:", resp)
 		order_id = extract_bp_order_id(resp)
@@ -329,6 +316,7 @@ def execute_hedge_cycle(bp_markets, bp_orders, aster_trade, bp_symbol, aster_sym
 				short_price_str = format(short_price, f".{price_decimals}f")
 				print(f"[Leg1] 重新挂单，最新价: {last}，挂单价: {short_price_str}")
 				
+				_guard_in_flight_order(stop_before)
 				resp = place_bp_limit_order(bp_orders, bp_symbol, side="Ask", price_str=short_price_str, quantity=quantity)
 				print("[Leg1] BP 重挂做空回执:", resp)
 				order_id = extract_bp_order_id(resp)
@@ -342,6 +330,7 @@ def execute_hedge_cycle(bp_markets, bp_orders, aster_trade, bp_symbol, aster_sym
 
 		if filled:
 			print("[Leg1] BP 做空已成交，ASTER合约 市价买入对冲...")
+			_guard_in_flight_order(stop_before)
 			try:
 				buy_resp = hedge_on_aster_futures(aster_trade, aster_symbol, side="BUY", quantity=quantity, recv_window=recv_window)
 				print("[Leg1] ASTER合约 市价买入回执:", buy_resp)
@@ -361,6 +350,8 @@ def execute_hedge_cycle(bp_markets, bp_orders, aster_trade, bp_symbol, aster_sym
 				print(f"[Leg1] ASTER合约对冲失败: {e}")
 		else:
 			print(f"[Leg1] 警告：BP 做空在 {max_retries} 次重试后仍未成交，跳过对冲。")
+	except FundingHalt:
+		raise
 	except Exception as e:
 		print(f"[Leg1] 异常: {e}")
 
@@ -378,6 +369,7 @@ def execute_hedge_cycle(bp_markets, bp_orders, aster_trade, bp_symbol, aster_sym
 		long_price_str = format(long_price, f".{price_decimals}f")
 		print(f"[Leg2] BP 限价做多价: {long_price_str} (基于最新价 {last})，symbol={bp_symbol}")
 
+		_guard_in_flight_order(stop_before)
 		resp = place_bp_limit_order(bp_orders, bp_symbol, side="Bid", price_str=long_price_str, quantity=quantity)
 		print("[Leg2] BP 做多下单回执:", resp)
 		order_id = extract_bp_order_id(resp)
@@ -433,6 +425,7 @@ def execute_hedge_cycle(bp_markets, bp_orders, aster_trade, bp_symbol, aster_sym
 				long_price_str = format(long_price, f".{price_decimals}f")
 				print(f"[Leg2] 重新挂单，最新价: {last}，挂单价: {long_price_str}")
 				
+				_guard_in_flight_order(stop_before)
 				resp = place_bp_limit_order(bp_orders, bp_symbol, side="Bid", price_str=long_price_str, quantity=quantity)
 				print("[Leg2] BP 重挂做多回执:", resp)
 				order_id = extract_bp_order_id(resp)
@@ -446,6 +439,7 @@ def execute_hedge_cycle(bp_markets, bp_orders, aster_trade, bp_symbol, aster_sym
 
 		if filled:
 			print("[Leg2] BP 做多已成交，ASTER合约 市价卖出对冲...")
+			_guard_in_flight_order(stop_before)
 			try:
 				sell_resp = hedge_on_aster_futures(aster_trade, aster_symbol, side="SELL", quantity=quantity, recv_window=recv_window)
 				print("[Leg2] ASTER合约 市价卖出回执:", sell_resp)
@@ -465,6 +459,8 @@ def execute_hedge_cycle(bp_markets, bp_orders, aster_trade, bp_symbol, aster_sym
 				print(f"[Leg2] ASTER合约对冲失败: {e}")
 		else:
 			print(f"[Leg2] 警告：BP 做多在 {max_retries} 次重试后仍未成交，跳过对冲。")
+	except FundingHalt:
+		raise
 	except Exception as e:
 		print(f"[Leg2] 异常: {e}")
 
@@ -508,7 +504,7 @@ def main():
 	between_sleep = int(trade_cfg.get("between_legs_sleep", 20))
 	
 	# 资金费率相关配置
-	stop_before_funding_minutes = int(trade_cfg.get("stop_before_funding_minutes", 5))  # 资金费率前几分钟停止
+	stop_before_funding_minutes = _pause_minutes(trade_cfg)
 	cycle_sleep = int(trade_cfg.get("cycle_sleep", 60))  # 每轮循环间隔秒数
 
 	# 确定符号与步进
@@ -530,11 +526,14 @@ def main():
 	cycle_count = 0
 	
 	while True:
+		stop, reason = should_stop_for_funding(stop_before_funding_minutes)
+		if stop:
+			print(f"[Funding] {reason}，暂停开启新一轮交易")
+			wait_until_funding_time(stop_before_funding_minutes)
+			continue
+
 		cycle_count += 1
 		print(f"\n[Cycle {cycle_count}] 开始新一轮对冲策略")
-		
-		# 显示当前资金费率时间信息
-		_, reason = should_stop_for_funding(stop_before_funding_minutes)
 		print(f"[Cycle {cycle_count}] {reason}")
 
 		# 执行对冲策略
@@ -550,4 +549,7 @@ def main():
 
 
 if __name__ == "__main__":
-	main()
+	try:
+		main()
+	except FundingHalt as exc:
+		raise SystemExit(str(exc)) from exc

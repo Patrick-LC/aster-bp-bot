@@ -1,5 +1,6 @@
 # tests/conftest.py
 import sys
+from datetime import datetime
 from pathlib import Path
 import pytest
 
@@ -37,4 +38,12 @@ def m():
 def patch_time(monkeypatch, m, fake_clock):
     # 只替換模組內的 time 變數，避免影響 Allure/pytest 自己的計時
     monkeypatch.setattr(m, "time", _FakeTime(fake_clock), raising=True)
+
+    # 時間與 UTC 共用測試時鐘，執行日期不影響交易迴圈測試。
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(fake_clock.time(), tz)
+
+    monkeypatch.setattr(m, "datetime", FakeDatetime)
     return m

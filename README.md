@@ -1,64 +1,52 @@
-# ASTER–BP Hedge Bot (Python)
+# ASTER-BP Hedge Bot
 
-本倉庫包含一個「Backpack 下單 + Aster Futures 對沖」的流程腳本，以及開發過程中為了降低回歸風險而補上的自動化測試。
+以 Python 串接 Backpack 與 Aster 永續合約 API 的跨交易所對沖原型。程式處理限價掛單、成交確認、逾時撤單與重掛，並在另一家交易所送出反向市價單。
 
-> 註：涉及交易/合約流程，程式碼以工程實作與測試示範為主；若要接真實資金請自行完整評估風險與權限設定。
+**離線回歸測試通過 32 項。** 在三段各五分鐘的模擬結算前暫停期間，兩家模擬交易所收到的送單呼叫合計由 60 次降至 0 次。三次測試都在結算點恢復執行。
 
-## 這個 Repo 有什麼
+[查看測試結果與重現步驟](tests/results/funding-pause.md) · [主迴圈](scripts/hedge_bp_aster_futures_loop.py) · [設定與操作說明](README_hedge_futures.md)
 
-- **生產腳本**：`scripts/hedge_bp_aster_futures_loop.py`
-  - 兩段對沖 cycle（Leg1 / Leg2）
-  - 監控成交、取消重掛、處理 API 例外
-  - funding time 前的行為控制（避免時間敏感造成不確定性）
-- **測試資產**：`tests/`
-  - 用 `pytest` 做回歸測試
-  - 用 `fakes/` 隔離外部交易所依賴、用 `fixtures/` 固化測試資料
-  - 測試結果可輸出成 Allure 報告（方便 review）
+## 結算前如何暫停
 
-## 腳本使用說明（如何設定金鑰 / 執行）
+原版能判斷是否進入暫停時段，主迴圈卻只顯示提醒，仍然啟動下一輪交易。修正後，主迴圈會依判斷結果等待，並在每次送單前重新檢查時間。測試直接記錄 Backpack 的 `execute` 和 Aster 的 `place_order` 被呼叫的時間。
 
-為避免 README 過長，腳本的設定與執行方式整理在：
-- `README_hedge_futures.md`
+`trade.stop_before_funding_minutes` 預設為 5，接受 0 至 479 的整數，0 表示停用。程式依固定的 UTC 00:00、08:00、16:00 計算，未向交易所查詢個別合約的實際結算時間。
 
-## 測試與回歸（pytest）
+| 以 UTC 08:00 結算為例 | 程式行為 |
+| --- | --- |
+| 07:55:00 起，尚未啟動新一輪 | 等待並重讀時鐘，暫停開啟新一輪交易 |
+| 第一筆報價在暫停期間才返回 | 捨棄報價，不送出首單 |
+| 本輪已有委託，下一筆下單、重掛或對沖被攔下 | 拋出 `FundingHalt` 並退出，需人工核對兩邊的委託、成交與部位 |
+| 08:00:00 起，原本在空閒等待 | 重新判斷時間，允許啟動下一輪交易 |
 
-這些測試是把開發時遇到的「不穩定/難重現情境」固定下來（例如：查單 404、成交狀態延遲、重掛後才成交、對沖下單失敗但流程仍需可預期），讓後續改動可以快速驗證行為有沒有跑掉。
+**風險界線**　暫停不會自動撤清既有掛單或平倉。先前的委託仍可能成交，留下單邊部位。程式因 `FundingHalt` 退出後不會在結算點自行重啟。
 
-### 目錄結構
+## 離線執行測試
 
-```text
-tests/
-  conftest.py
-  fakes/
-  fixtures/
-  test_hedge_logic.py
-```
-
-### 安裝測試依賴
+在儲存庫根目錄使用 Python 3.12 環境執行。測試透過 [模擬交易所與時鐘](tests/fakes/) 取代外部服務，不需要交易金鑰或實盤設定檔。
 
 ```bash
 python -m pip install -r requirements-dev.txt
+python -m pytest -o addopts= -q
 ```
 
-### 執行測試
+列出三個結算時段的送單呼叫次數可執行下列指令。
 
 ```bash
-pytest -q
+python -m pytest -o addopts= -q -s tests/test_funding_pause.py::test_resume_only_at_settlement
 ```
 
-### 產出 Allure 測試資料
+| 測試檔 | 覆蓋情境 | 本次通過 |
+| --- | --- | ---: |
+| [test_hedge_logic.py](tests/test_hedge_logic.py) | 價格精度、查單 404、重掛後成交、對沖失敗 | 11 |
+| [test_funding_pause.py](tests/test_funding_pause.py) | 結算邊界、跨日、自訂時間、延遲報價、中途攔截與恢復 | 21 |
 
-如果你習慣把結果視覺化/留痕，可在執行時輸出 Allure results：
+需要 Allure 測試資料時，可執行 `python -m pytest --alluredir=allure-results`。該目錄由本機產生，已列入 `.gitignore`。
 
-```bash
-pytest -q --alluredir=allure-results
-```
+## 對沖流程
 
-> Allure 的 report 產生/檢視方式依你的環境與安裝而定；本倉庫會保留 `allure-results/` 的輸出格式作為結果載體。
+1. Backpack 限價做空，確認成交後在 Aster 送出買入市價單。
+2. 經過設定的等待時間後，Backpack 限價做多，確認成交後在 Aster 送出賣出市價單。
+3. 兩段流程都會監控掛單狀態，逾時後嘗試取消並依最新價格重掛。
 
-## 對沖流程概覽
-
-- **Leg1**：BP 以「最新價 + offset%」掛限價做空；成交後在 Aster Futures 以市價 **BUY** 對沖
-- **Leg2**：BP 以「最新價 - offset%」掛限價做多；成交後在 Aster Futures 以市價 **SELL** 對沖
-- **未成交處理**：持續監控 → 逾時取消 → 依最新價重掛（用於覆蓋重試/重掛/狀態機分支）
-- **Funding time**：接近結算時間可停止下單（降低時間敏感的不確定性）
+目前原型沿用查單回傳 404 時可能視為已成交的處理方式。離線測試只驗證程式行為，無法證明實際成交或對沖成功。

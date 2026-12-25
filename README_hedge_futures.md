@@ -11,7 +11,7 @@
 
 - **合约对冲**: 使用Aster合约API进行对冲交易
 - **智能监控**: 持续监控BP订单状态，自动重挂未成交订单
-- **资金费率管理**: 自动检测资金费率时间，避免在费率结算前后交易
+- **资金费率管理**: 按固定 UTC 时刻计算结算前的暂停区间，每次下单前重新检查
 - **错误处理**: 完善的错误处理和重试机制
 - **实时日志**: 详细的交易日志和状态监控
 
@@ -68,7 +68,7 @@ python scripts/hedge_bp_aster_futures_loop.py config/hedge_futures.yaml
 3. 在BP上下限价做空订单
 4. 持续监控订单状态
 5. 如果10秒内未成交，取消订单并重新挂单
-6. 订单成交后，立即在Aster合约上做多对冲
+6. 确认成交后再次检查时间，允许下单时在 Aster 合约上做多对冲
 
 ### 第二腿：BP做多 + Aster合约做空
 
@@ -77,11 +77,15 @@ python scripts/hedge_bp_aster_futures_loop.py config/hedge_futures.yaml
 3. 在BP上下限价做多订单
 4. 持续监控订单状态
 5. 如果10秒内未成交，取消订单并重新挂单
-6. 订单成交后，立即在Aster合约上做空对冲
+6. 确认成交后再次检查时间，允许下单时在 Aster 合约上做空对冲
 
 ## 资金费率管理
 
-脚本会自动检测资金费率时间（每8小时一次：00:00, 08:00, 16:00 UTC），并在费率结算前停止交易，避免额外的资金费用。
+脚本按 UTC 00:00、08:00、16:00 计算，未查询交易所实际结算时间。`trade.stop_before_funding_minutes` 默认为 5，允许 0 至 479 的整数，0 表示关闭。以 08:00 为例，07:55:00 起暂停新一轮，08:00:00 起重新判断。首笔报价在暂停期间返回时会被丢弃。
+
+本轮已有委托时，如果重挂、对冲或第二腿下单被暂停规则拦截，脚本会以 `FundingHalt` 退出。不会自动平仓或撤清所有挂单。已发出的委托仍可能成交，可能留下单边敞口。重启前请核实两边委托、成交和仓位。
+
+[查看离线测试结果、对照数据与复现步骤](tests/results/funding-pause.md)
 
 ## 监控和日志
 
@@ -118,14 +122,14 @@ python scripts/hedge_bp_aster_futures_loop.py config/hedge_futures.yaml
 | offset_percent | 价格偏移百分比 | 0.2 |
 | first_wait_seconds | 第一腿等待时间 | 10 |
 | between_legs_sleep | 两腿之间等待时间 | 20 |
-| stop_before_funding_minutes | 资金费率前停止交易分钟数 | 5 |
+| stop_before_funding_minutes | 结算前暂停下单的分钟数，取值 0 至 479，0 表示停用 | 5 |
 | cycle_sleep | 每轮循环间隔秒数 | 60 |
 
 ## 示例输出
 
 ```
 [Cycle 1] 开始新一轮对冲策略
-[Cycle 1] 距离资金费率时间 16:00 UTC 还有 120分钟
+[Cycle 1] 距离资金费率时间 16:00 UTC 还有 120分0秒
 
 [Cycle 1] 开始执行对冲策略
 [Leg1] BP 限价做空价: 1.7234 (基于最新价 1.72)，symbol=ASTER_USDC_PERP
